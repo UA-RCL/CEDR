@@ -13,6 +13,7 @@
 #include <thread>
 
 #include <random>
+#include <algorithm>
 #include <sched.h>
 #include <pthread.h>
 #include <cstdarg>
@@ -37,7 +38,7 @@ pthread_mutex_t ready_queue_mutex;
 pthread_mutex_t poison_queue_mutex;
 
 std::map <pthread_t, cedr_app *> app_thread_map;
-pthread_mutex_t app_thread_map_mutex;
+pthread_mutex_t app_thread_map_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 void* dash_functions [api_types::NUM_API_TYPES][precision_types::NUM_PRECISION_TYPES][resource_type::NUM_RESOURCE_TYPES] = {NULL};
 std::list<std::pair<std::string, void*>> dash_dlhandles = {};
@@ -55,7 +56,7 @@ extern "C" void enqueue_kernel(const char* kernel_name, const char* precision_na
   if (kernel_str == "POISON_PILL") {
     LOG_INFO << "I am injecting a poison pill to tell the host thread that I'm done executing";
 
-    task_nodes* new_node = (task_nodes*) calloc(1, sizeof(task_nodes));
+    task_nodes* new_node = new task_nodes{};
     new_node->task_name = "POISON PILL";
     new_node->parent_app_pthread = pthread_self();
     pthread_mutex_lock(&app_thread_map_mutex);
@@ -85,7 +86,7 @@ extern "C" void enqueue_kernel(const char* kernel_name, const char* precision_na
 
   LOG_INFO << "I am enqueueing a new \'" << kernel_str << "\' task";
 
-  task_nodes* new_node = (task_nodes*) calloc(1, sizeof(task_nodes));
+  task_nodes* new_node = new task_nodes{};
   new_node->task_name = kernel_str;
   new_node->task_type = api;
   
@@ -125,8 +126,8 @@ extern "C" void enqueue_kernel(const char* kernel_name, const char* precision_na
 
  
 
-  pthread_mutex_unlock(&app_thread_map_mutex);
   new_node->task_id = new_node->app_pnt->task_count;  new_node->app_pnt->task_count++;
+  pthread_mutex_unlock(&app_thread_map_mutex);
 
   // Push this node onto the ready queue
   // Note: this would be a GREAT place for a lock-free multi-producer queue
@@ -137,29 +138,38 @@ extern "C" void enqueue_kernel(const char* kernel_name, const char* precision_na
   LOG_INFO << "I have finished initializing my \'" << kernel_str << "\' node and pushed it onto the task list";
 }
 
-void nk_thread_func(void* app_pnt) {
+void *nk_thread_func(void* app_pnt) {
   cedr_app* app = (cedr_app*) app_pnt;
+  pthread_mutex_lock(&app_thread_map_mutex);
 #if defined(USEPERF)
   struct perf_event_attr PERF_EA[PERF_EVENT_NUM]; // Might not be needed, can just use single variable
   int FILE_DESCRIPTOR[PERF_EVENT_NUM];
-  LOG_INFO << "Initializing PERF on " << app->app_name << " with app ID " << app->app_id;
-  for (int i=0; i < PERF_EVENT_NUM; i++){
-    memset(&(PERF_EA[i]), 0, sizeof(struct perf_event_attr));
-    PERF_EA[i].type = PERF_TYPES[perf_event_types[i]];
-    PERF_EA[i].size = sizeof(struct perf_event_attr);
-    PERF_EA[i].config = perf_events[i];
-    PERF_EA[i].disabled = 1;
-    PERF_EA[i].exclude_kernel = 1;
-    PERF_EA[i].exclude_hv = 1;
-    FILE_DESCRIPTOR[i] = perf_event_open(&(PERF_EA[i]), 0, -1, -1, 0);
-    if(FILE_DESCRIPTOR[i] == -1){
-      LOG_ERROR << "PERF error " << FILE_DESCRIPTOR[i] << " " << strerror(errno) << " on " << perf_events_string[i];
+  if (app->perf_enabled) {
+    LOG_INFO << "Initializing PERF on " << app->app_name << " with app ID " << app->app_id;
+    for (int i=0; i < PERF_EVENT_NUM; i++){
+      memset(&(PERF_EA[i]), 0, sizeof(struct perf_event_attr));
+      PERF_EA[i].type = PERF_TYPES[perf_event_types[i]];
+      PERF_EA[i].size = sizeof(struct perf_event_attr);
+      PERF_EA[i].config = perf_events[i];
+      PERF_EA[i].disabled = 1;
+      PERF_EA[i].exclude_kernel = 1;
+      PERF_EA[i].exclude_hv = 1;
+      FILE_DESCRIPTOR[i] = perf_event_open(&(PERF_EA[i]), 0, -1, -1, 0);
+      if(FILE_DESCRIPTOR[i] == -1){
+        const int perf_error = errno;
+        LOG_ERROR << "PERF error " << FILE_DESCRIPTOR[i] << " " << strerror(errno) << " on " << perf_events_string[i];
+        if (perf_error == EACCES || perf_error == EPERM) {
+          fprintf(stderr, "PERF access denied for %s: %s. Check perf_event_paranoid or CAP_PERFMON.\n",
+                  perf_events_string[i].c_str(), strerror(perf_error));
+          exit(EXIT_FAILURE);
+        }
+      }
+      app->perf_fd[i] = FILE_DESCRIPTOR[i];
+      ioctl(app->perf_fd[i], PERF_EVENT_IOC_RESET, 0);
+      ioctl(app->perf_fd[i], PERF_EVENT_IOC_ENABLE, 0);
     }
-    app->perf_fd[i] = FILE_DESCRIPTOR[i];
-    ioctl(app->perf_fd[i], PERF_EVENT_IOC_RESET, 0);
-    ioctl(app->perf_fd[i], PERF_EVENT_IOC_ENABLE, 0);
+    LOG_INFO << "Reseting perf counters on " << app->app_name << " with app ID " << app->app_id;
   }
-  LOG_INFO << "Reseting perf counters on " << app->app_name << " with app ID " << app->app_id;
 #endif
  
   // Cast our voidptr argument to be a function pointer #justCThings
@@ -167,11 +177,13 @@ void nk_thread_func(void* app_pnt) {
   struct timespec real_current_time {};
   clock_gettime(CLOCK_MONOTONIC_RAW, &real_current_time);
   app->start_time = (real_current_time.tv_sec * SEC2NANOSEC + real_current_time.tv_nsec);  
+  pthread_mutex_unlock(&app_thread_map_mutex);
   int (*libmain)(int, char**, char**) = (int(*)(int, char**, char**)) app->main_func_handle;  // Call the library's main
   const char* argv = "cedr_app";
   (*libmain)(1, (char**) &argv, nullptr);
   // Once it's complete, enqueue a poison pill to signal the runtime
   enqueue_kernel("POISON_PILL", precision_type_names[0], 0);
+  return nullptr;
 }
 
 void parseAPIImplementations(ConfigManager &cedr_config) {
@@ -256,9 +268,7 @@ void writeTimingTrace(FILE* trace_fp, ConfigManager &cedr_config, worker_thread 
         continue;
       }
     }
-    if (trace_fp == nullptr) {
-      LOG_ERROR << "Error opening output trace file!";
-    } else {
+    {
       while (completed_task_queue_length != 0) {
         pthread_mutex_lock(&(hardware_thread_handle[i].resource_mutex));
         task_nodes *task = hardware_thread_handle[i].completed_task_dequeue.front();
@@ -285,16 +295,14 @@ void writeTimingTrace(FILE* trace_fp, ConfigManager &cedr_config, worker_thread 
           *earliestStart = s0;
         }
 
-        fprintf(trace_fp,
+        if (trace_fp) {
+          fprintf(trace_fp,
           "app_id: %d, app_name: %s, task_id: %d, task_name: %s, "
           "resource_name: %s, ref_start_time: %" PRIu64 ", ref_stop_time: %" PRIu64 ", "
           "actual_exe_time: %" PRIu64 "\n",
           log_obj.app_id, log_obj.app_name, log_obj.task_id, log_obj.task_name, log_obj.assign_resource_name, s0, e0, e0 - s0);
-
-        free(task->task_name.data());
-        free(task->assigned_resource_name.data());
-        free(task->args.data());
-        free(task);
+        }
+        delete task;
 
         completed_task_queue_length--;
       }
@@ -322,6 +330,9 @@ void writeApplicationTrace(FILE* apptrace_fp, ConfigManager &cedr_config,  worke
       struct struct_applogging applog_obj {};
       auto erase_app = (*completed_app);
       completed_app++;
+      // A trace cleanup threshold must not discard an application whose final
+      // feature sample is still waiting for the next sampling interval.
+      if (cedr_config.getPeriodicLogs() && !erase_app->profile_completed_logged) continue;
       strncpy(applog_obj.app_name, erase_app->app_name, 50);
       applog_obj.app_id = erase_app->app_id;
       applog_obj.arrival = erase_app->arrival_time;
@@ -358,9 +369,10 @@ void writeApplicationTrace(FILE* apptrace_fp, ConfigManager &cedr_config,  worke
           ioctl(erase_app->perf_fd[i], PERF_EVENT_IOC_DISABLE, 0);
         }
         for (int i=0; i < PERF_EVENT_NUM; i++){
-          read(erase_app->perf_fd[i], &(perf_counter[i]), sizeof(uint64_t));
+          perf_counter[i] = erase_app->perf_fd[i] < 0 ? erase_app->APP_perf_counters[i] : readPerfCounter(erase_app->perf_fd[i]);
           erase_app->APP_perf_counters[i] = perf_counter[i];
           close(erase_app->perf_fd[i]);
+          erase_app->perf_fd[i] = -1;
         }
       }
       #endif      
@@ -384,6 +396,7 @@ void writeApplicationTrace(FILE* apptrace_fp, ConfigManager &cedr_config,  worke
               applog_obj.app_id, applog_obj.app_name, applog_obj.arrival, applog_obj.start, applog_obj.end, applog_obj.app_runtime, applog_obj.app_lifetime);
 
       completed_nonstreaming_apps->remove(erase_app);
+      free(erase_app->PE_todo_queue);
       free(erase_app);
       // Exit if logging threshold is reached
       logging_counter++;
@@ -452,7 +465,6 @@ void launchDaemonRuntime(ConfigManager &cedr_config, pthread_t *resource_handle,
   std::list<struct struct_applogging> app_log;
 #if defined(ANOMALY_DETECTION)
   std::list<struct struct_adfeaturelogging> ad_feature_log;
-  std::list<struct struct_adfeaturelogging> ad_feature_log_periodic;
   uint64_t total_makespan_start=0xFFFFFFFFFFFFFFFF;
   uint64_t total_makespan_end=0;
 #endif
@@ -498,11 +510,10 @@ void launchDaemonRuntime(ConfigManager &cedr_config, pthread_t *resource_handle,
   // Create directory for the daemon process to capture the execution time for the submitted jobs
   struct stat info {};
   std::string log_path;
-  FILE *trace_fp;
-  FILE *schedtrace_fp;
-  FILE *apptrace_fp;
+  FILE *trace_fp = nullptr;
+  FILE *schedtrace_fp = nullptr;
+  FILE *apptrace_fp = nullptr;
 #if defined(ANOMALY_DETECTION)
-  FILE *ad_features_fp;
   uint64_t ad_features_log_id = 0;
 #endif
   if (stat("./log_dir/", &info) != 0) {
@@ -578,6 +589,87 @@ void launchDaemonRuntime(ConfigManager &cedr_config, pthread_t *resource_handle,
   uint64_t latestFinish = 0;
   prev_emul_time = cedrGetTime(hardware_thread_handle[0].time_per_cycle);
 
+#if defined(ANOMALY_DETECTION)
+  auto sampleProfiles = [&](bool force) {
+    if (!cedr_config.getLogTraces() || !cedr_config.getPeriodicLogs()) return;
+    const uint64_t now = cedrGetTime(hardware_thread_handle[0].time_per_cycle);
+    if (!force && now - prev_emul_time < cedr_config.getLoggingPeriod()) return;
+    prev_emul_time = now;
+    const bool pending = std::any_of(completed_nonstreaming_apps.begin(), completed_nonstreaming_apps.end(),
+                                     [](cedr_app *app) { return !app->profile_completed_logged; });
+    if (arrived_nonstreaming_apps.empty() && !pending) return;
+    FILE *fp = fopen((log_path + "/ad_features.csv").c_str(),
+                     cedr_config.getOverwritePeriodicLog() ? "w" : "a");
+    if (!fp) { perror("ad_features.csv"); exit(EXIT_FAILURE); }
+    if (ad_features_log_id++ == 0 || cedr_config.getOverwritePeriodicLog()) {
+      fprintf(fp, "app_id,app_name,app_size,app_runtime,app_task_count,max_in_ready_queue,max_in_todo_queue,ref_arrival_time,app_diff_arrival_time,app_lifetime,app_api_min,app_api_max,app_api_mean");
+      for (unsigned i = 0; i < cedr_config.getTotalResources(); ++i)
+        fprintf(fp, ",%s_todo_queue", hardware_thread_handle[i].resource_name.c_str());
+      for (unsigned i = 0; i < cedr_config.getTotalResources(); ++i)
+        fprintf(fp, ",%s", hardware_thread_handle[i].resource_name.c_str());
+#if defined(USEPERF)
+      if (cedr_config.getUsePERF()) {
+        for (const auto &name : perf_events_string) fprintf(fp, ",API_%s", name.c_str());
+        for (const auto &name : perf_events_string) fprintf(fp, ",APP_%s", name.c_str());
+      }
+#endif
+#if defined(CUPTI_LOGGING)
+      for (const auto &name : eventNames) fprintf(fp, ",APP_cupti_%s", name);
+#endif
+      fprintf(fp, ",app_is_running\n");
+    }
+    uint64_t previous_arrival = 0;
+    bool first_sample = true;
+    auto writeSample = [&](cedr_app *app, bool running) {
+      pthread_mutex_lock(&app_thread_map_mutex);
+      if (!app->start_time || (!running && app->profile_completed_logged)) {
+        pthread_mutex_unlock(&app_thread_map_mutex);
+        return;
+      }
+      total_makespan_start = std::min(total_makespan_start, app->start_time);
+      const uint64_t observation_time = cedrGetTime(hardware_thread_handle[0].time_per_cycle);
+      const uint64_t span = observation_time > total_makespan_start ? observation_time - total_makespan_start : 0;
+      const uint64_t end = running ? observation_time : app->finish_time;
+      const uint64_t elapsed = end > app->start_time ? end - app->start_time : 0;
+      const uint64_t arrival_diff = first_sample ? 0 :
+          (app->arrival_time > previous_arrival ? app->arrival_time - previous_arrival : previous_arrival - app->arrival_time);
+      previous_arrival = app->arrival_time;
+      first_sample = false;
+      fprintf(fp, "%d,%s,%llu,%" PRIu64 ",%d,%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%f",
+              app->app_id, app->app_name, app->file_size, elapsed, app->task_count,
+              app->max_in_ready_queue, app->max_in_todo_queue, app->arrival_time, arrival_diff,
+              end > app->arrival_time ? end - app->arrival_time : 0,
+              app->total_task ? app->min_task : 0, app->max_task,
+              app->task_count ? double(app->total_task) / app->task_count : 0.0);
+      for (unsigned i = 0; i < cedr_config.getTotalResources(); ++i) fprintf(fp, ",%u", app->PE_todo_queue[i]);
+      for (unsigned i = 0; i < cedr_config.getTotalResources(); ++i)
+        fprintf(fp, ",%f", span ? double(hardware_thread_handle[i].total_runtime) / span : 0.0);
+#if defined(USEPERF)
+      if (cedr_config.getUsePERF()) {
+        for (int i = 0; i < PERF_EVENT_NUM; ++i) fprintf(fp, ",%llu", app->API_perf_counters[i]);
+        for (int i = 0; i < PERF_EVENT_NUM; ++i) {
+          if (app->perf_fd[i] >= 0) {
+            if (!running) ioctl(app->perf_fd[i], PERF_EVENT_IOC_DISABLE, 0);
+            app->APP_perf_counters[i] = readPerfCounter(app->perf_fd[i]);
+            if (!running) { close(app->perf_fd[i]); app->perf_fd[i] = -1; }
+          }
+          fprintf(fp, ",%llu", app->APP_perf_counters[i]);
+        }
+      }
+#endif
+#if defined(CUPTI_LOGGING)
+      for (int i = 0; i < CUPTI_EVENT_NUM; ++i) fprintf(fp, ",%llu", app->APP_cupti_counters[i]);
+#endif
+      fprintf(fp, ",%d\n", running ? 1 : 0);
+      if (!running) app->profile_completed_logged = true;
+      pthread_mutex_unlock(&app_thread_map_mutex);
+    };
+    for (auto app : arrived_nonstreaming_apps) writeSample(app, true);
+    for (auto app : completed_nonstreaming_apps) writeSample(app, false);
+    fclose(fp);
+  };
+#endif
+
   // Begin execution
   LOG_INFO << "Indefinite run starting";
   while (true) {
@@ -649,6 +741,12 @@ void launchDaemonRuntime(ConfigManager &cedr_config, pthread_t *resource_handle,
         new_app->app_id = appNum;
         new_app->task_count = 0;
         new_app->is_running = false;
+        new_app->start_time = 0;
+        new_app->profile_completed_logged = false;
+#if defined(USEPERF)
+        new_app->perf_enabled = cedr_config.getUsePERF();
+        std::fill_n(new_app->perf_fd, PERF_EVENT_NUM, -1);
+#endif
         new_app->arrival_time = emul_time + accum_period * US2NANOSEC;
         #if defined(ANOMALY_DETECTION)
           new_app->file_size = st.st_size;
@@ -724,9 +822,10 @@ void launchDaemonRuntime(ConfigManager &cedr_config, pthread_t *resource_handle,
             ioctl(task->app_pnt->perf_fd[i], PERF_EVENT_IOC_DISABLE, 0);
           }
           for (int i=0; i < PERF_EVENT_NUM; i++){
-            read(task->app_pnt->perf_fd[i], &(perf_counter[i]), sizeof(uint64_t));
+            perf_counter[i] = readPerfCounter(task->app_pnt->perf_fd[i]);
             task->app_pnt->APP_perf_counters[i] = perf_counter[i];
             close(task->app_pnt->perf_fd[i]);
+            task->app_pnt->perf_fd[i] = -1;
           }
         }
         #endif
@@ -814,6 +913,9 @@ void launchDaemonRuntime(ConfigManager &cedr_config, pthread_t *resource_handle,
 
       ipc_cmd.cmd_type = NOPE;
       LOG_INFO << "Exit command initiated. Terminating runtime while-loop";
+#if defined(ANOMALY_DETECTION)
+      sampleProfiles(true);
+#endif
       break;
     }
 
@@ -858,11 +960,16 @@ void launchDaemonRuntime(ConfigManager &cedr_config, pthread_t *resource_handle,
 
         // NOTE: Finally creating thread
         uint64_t clock_vir = cedrGetTime(hardware_thread_handle[0].time_per_cycle);          
-        pthread_create(&(app->app_pthread), &non_kernel_attr, (void *(*)(void *)) nk_thread_func, (void*) app); //app->main_func_handle
+        pthread_mutex_lock(&app_thread_map_mutex);
+        int create_result = pthread_create(&(app->app_pthread), &non_kernel_attr, nk_thread_func, (void*) app); //app->main_func_handle
+        pthread_attr_destroy(&non_kernel_attr);
+        if (create_result != 0) {
+          fprintf(stderr, "Application thread creation failed: %s\n", strerror(create_result));
+          exit(EXIT_FAILURE);
+        }
         //app->start_time = clock_vir;
         app->is_running = true;
         LOG_INFO << "Thread for application " << app->app_name << " launched!";
-        pthread_mutex_lock(&app_thread_map_mutex);
         app_thread_map[app->app_pthread] = app; // NEW: Store application structs indexed by their main thread
         pthread_mutex_unlock(&app_thread_map_mutex);
       }
@@ -915,223 +1022,7 @@ void launchDaemonRuntime(ConfigManager &cedr_config, pthread_t *resource_handle,
       current_ready_queue_size = 0;
     } // Logging enabled
 
-#ifdef ANOMALY_DETECTION
-    // TODO: remove below if's 
-    if(cedr_config.getLogTraces()){
-      if(cedr_config.getPeriodicLogs()){
-        struct struct_adfeaturelogging featurelog_obj {};
-        emul_time = cedrGetTime(hardware_thread_handle[0].time_per_cycle);
-        //printf("emul_time-prev_emul_time  = %lli  \t config_period = %lli \n",emul_time-prev_emul_time ,cedr_config.getLoggingPeriod());
-
-        if(emul_time - prev_emul_time > cedr_config.getLoggingPeriod()){ //1000000000, let's make it 10
-          //printf("emul_time = %lli \t prev_emul_time = %lli \t config_period = %lli \n",emul_time,prev_emul_time,cedr_config.getLoggingPeriod());
-          if (arrived_nonstreaming_apps.size() != 0){
-            for(auto iterator = arrived_nonstreaming_apps.begin(); iterator != arrived_nonstreaming_apps.end(); iterator++){
-              auto running_app = *iterator;
-              running_app->finish_time = emul_time;
-              total_makespan_start = running_app->start_time > total_makespan_start ? total_makespan_start : running_app->start_time;
-              total_makespan_end = running_app->finish_time > total_makespan_end ? running_app->finish_time : total_makespan_end;
-              struct struct_adfeaturelogging featurelog_obj {};
-              strncpy(featurelog_obj.app_name, running_app->app_name, 50);
-              featurelog_obj.app_id = running_app->app_id;
-              featurelog_obj.arrival = running_app->arrival_time;
-              featurelog_obj.start = running_app->start_time;
-              featurelog_obj.end = running_app->finish_time;
-              featurelog_obj.app_runtime = running_app->finish_time - running_app->start_time;
-              featurelog_obj.app_lifetime = running_app->finish_time - running_app->arrival_time;
-              featurelog_obj.task_count = running_app->task_count;
-              featurelog_obj.max_in_ready_queue = running_app->max_in_ready_queue;
-              featurelog_obj.max_in_todo_queue = running_app->max_in_todo_queue;
-              featurelog_obj.PE_todo_queue = (unsigned int *)calloc(cedr_config.getTotalResources(), sizeof(unsigned int));
-              for (int i = 0; i < cedr_config.getTotalResources(); i++){
-                featurelog_obj.PE_todo_queue[i] = running_app->PE_todo_queue[i];
-              }
-              featurelog_obj.file_size = running_app->file_size;
-              featurelog_obj.min_task = running_app->total_task == 0 ? 0 : running_app->min_task;
-              featurelog_obj.max_task = running_app->total_task == 0 ? 0 : running_app->max_task;
-              featurelog_obj.mean_task = running_app->total_task == 0 ? 0.0f : (float) running_app->total_task / (float) running_app->task_count;
-              featurelog_obj.is_running = 1;
-              #if defined(USEPERF)
-              if (cedr_config.getUsePERF()){
-                unsigned long long perf_counter[PERF_EVENT_NUM];
-                /*for (int i=0; i < PERF_EVENT_NUM; i++){
-                  ioctl(running_app->perf_fd[i], PERF_EVENT_IOC_DISABLE, 0);
-                }*/
-                for (int i=0; i < PERF_EVENT_NUM; i++){
-                  read(running_app->perf_fd[i], &(perf_counter[i]), sizeof(uint64_t));
-                  running_app->APP_perf_counters[i] = perf_counter[i];
-                  //close(running_app->perf_fd[i]);
-                  
-                }
-              }
-              /*for (int i=0; i < PERF_EVENT_NUM; i++){
-                  ioctl(running_app->perf_fd[i], PERF_EVENT_IOC_RESET, 0);
-                  ioctl(running_app->perf_fd[i], PERF_EVENT_IOC_ENABLE, 0);
-              }*/         
-              #endif
-              #if defined(USEPERF)
-              if (cedr_config.getUsePERF()){
-                for (int i=0; i < PERF_EVENT_NUM; i++){
-                  featurelog_obj.API_perf_counters[i] = running_app->API_perf_counters[i];
-                  featurelog_obj.APP_perf_counters[i] = running_app->APP_perf_counters[i];
-                }
-              }
-              #endif                          
-              #if defined(CUPTI_LOGGING)
-                for (int i=0; i < CUPTI_EVENT_NUM; i++){
-                  featurelog_obj.APP_cupti_counters[i] = running_app->APP_cupti_counters[i];
-                }
-              #endif
-              ad_feature_log_periodic.push_back(featurelog_obj);
-            }
-            //printf("size of completed_nonstreaming_apps %d .. \n",completed_nonstreaming_apps.size());
-            for (auto completed_app = completed_nonstreaming_apps.begin(), completed_app_end = completed_nonstreaming_apps.end(); completed_app!=completed_app_end;) {
-              struct struct_applogging applog_obj {};
-              auto erase_app = (*completed_app); completed_app++;
-              strncpy(applog_obj.app_name, erase_app->app_name, 50);
-              /*if(emul_time - erase_app->finish_time > cedr_config.getAppLoggingThreshold() || erase_app->anomaly_or_not){
-                continue;
-              }*/
-              //printf("ENtering for loop .. \n");
-              applog_obj.app_id = erase_app->app_id;
-              applog_obj.arrival = erase_app->arrival_time;
-              applog_obj.start = erase_app->start_time;
-              applog_obj.end = erase_app->finish_time; 
-              applog_obj.app_runtime = applog_obj.end - applog_obj.start;
-              applog_obj.app_lifetime = applog_obj.end - applog_obj.arrival;
-              total_makespan_start = applog_obj.start > total_makespan_start ? total_makespan_start : applog_obj.start;
-              total_makespan_end = applog_obj.end > total_makespan_end ? applog_obj.end : total_makespan_end;
-              struct struct_adfeaturelogging featurelog_obj {};
-              strncpy(featurelog_obj.app_name, applog_obj.app_name, 50);
-              featurelog_obj.app_id = applog_obj.app_id;
-              featurelog_obj.arrival = applog_obj.arrival;
-              featurelog_obj.start = applog_obj.start;
-              featurelog_obj.end = applog_obj.end;
-              featurelog_obj.app_runtime = applog_obj.app_runtime;
-              featurelog_obj.app_lifetime = applog_obj.app_lifetime;
-              featurelog_obj.task_count = erase_app->task_count;
-              featurelog_obj.max_in_ready_queue = erase_app->max_in_ready_queue;
-              featurelog_obj.max_in_todo_queue = erase_app->max_in_todo_queue;
-              featurelog_obj.PE_todo_queue = (unsigned int *)calloc(cedr_config.getTotalResources(), sizeof(unsigned int));
-              for (int i = 0; i < cedr_config.getTotalResources(); i++){
-                featurelog_obj.PE_todo_queue[i] = erase_app->PE_todo_queue[i];
-              }
-              featurelog_obj.file_size = erase_app->file_size;
-              featurelog_obj.min_task = erase_app->total_task == 0 ? 0 : erase_app->min_task; //erase_app->min_task;
-              featurelog_obj.max_task = erase_app->total_task == 0 ? 0 : erase_app->max_task;
-              featurelog_obj.mean_task = erase_app->total_task == 0 ? 0.0f : (float) erase_app->total_task; //(float) running_app->task_count; (float) erase_app->total_task / (float) erase_app->task_count;
-              featurelog_obj.is_running = 0;
-              #if defined(USEPERF)
-              if (cedr_config.getUsePERF()){
-                 unsigned long long perf_counter[PERF_EVENT_NUM];
-                /*for (int i=0; i < PERF_EVENT_NUM; i++){
-                ioctl(erase_app->perf_fd[i], PERF_EVENT_IOC_DISABLE, 0);
-                }*/               
-                for (int i=0; i < PERF_EVENT_NUM; i++){
-                  featurelog_obj.API_perf_counters[i] = erase_app->API_perf_counters[i];
-                  //featurelog_obj.APP_perf_counters[i] = erase_app->APP_perf_counters[i];
-                  read(erase_app->perf_fd[i], &(perf_counter[i]), sizeof(uint64_t));
-                   erase_app->APP_perf_counters[i] = perf_counter[i];
-                   featurelog_obj.APP_perf_counters[i] =  erase_app->APP_perf_counters[i]; 
-                  //close(erase_app->perf_fd[i]);
-                  // you will need to close the PERF files here since the apps are done. 
-                }
-              }
-              #endif              
-              #if defined(CUPTI_LOGGING)
-                for (int i=0; i < CUPTI_EVENT_NUM; i++){
-                  featurelog_obj.APP_cupti_counters[i] = erase_app->APP_cupti_counters[i];
-                }
-              #endif
-              ad_feature_log_periodic.push_back(featurelog_obj);
-            }
-            //printf("cedr_config.getOverwritePeriodicLog() = %d",cedr_config.getOverwritePeriodicLog());
-            if(cedr_config.getOverwritePeriodicLog()) ad_features_fp = fopen((log_path + "/ad_features" +".csv").c_str(), "w"); 
-            else ad_features_fp =  ad_features_fp = fopen((log_path + "/ad_features" +".csv").c_str(), "a"); 
-            //else ad_features_fp = ad_features_fp = fopen((log_path + "/ad_features" + std::to_string(ad_features_log_id) +".csv").c_str(), "w");
-            if(ad_features_fp == nullptr){
-              LOG_ERROR << "Error outputting anomaly detection feature file!";
-            }
-            if(ad_features_log_id == 0 ||  cedr_config.getOverwritePeriodicLog()){
-              fprintf(ad_features_fp, "app_id,app_name,app_size,app_runtime,app_task_count,max_in_ready_queue,max_in_todo_queue,ref_arrival_time,app_diff_arrival_time,app_lifetime,app_api_min,app_api_max,app_api_mean");
-              for (int i = 0; i < cedr_config.getTotalResources(); i++) {
-                fprintf(ad_features_fp, ",%s_todo_queue", hardware_thread_handle[i].resource_name.c_str());
-              }
-              for (int i = 0; i < cedr_config.getTotalResources(); i++) {
-                fprintf(ad_features_fp, ",%s", hardware_thread_handle[i].resource_name.c_str());
-              }
-              #if defined(USEPERF)
-              if (cedr_config.getUsePERF()){
-                for (int i=0; i < PERF_EVENT_NUM; i++){
-                  fprintf(ad_features_fp, ",API_%s", perf_events_string[i].c_str());
-                }
-                for (int i=0; i < PERF_EVENT_NUM; i++){
-                  fprintf(ad_features_fp, ",APP_%s", perf_events_string[i].c_str());
-                }
-              }              
-              #endif            
-              fprintf(ad_features_fp, ",app_is_running");
-              #if defined(CUPTI_LOGGING)
-                for (int i=0; i < CUPTI_EVENT_NUM; i++){
-                  fprintf(ad_features_fp, ",APP_cupti_%s", eventNames[i]);
-                }
-              #endif
-              fprintf(ad_features_fp, ",app_is_running");
-              fprintf(ad_features_fp, "\n");
-            }  
-            std::list<struct struct_adfeaturelogging>::iterator it;
-            it = ad_feature_log_periodic.begin();
-            uint64_t diff_arrival_time=0;
-            uint64_t prev_arrival_time=it->arrival;
-            while(it != ad_feature_log_periodic.end()){
-              struct struct_adfeaturelogging featurelog_obj = *it;
-              diff_arrival_time = (featurelog_obj.arrival > prev_arrival_time) ? featurelog_obj.arrival - prev_arrival_time : prev_arrival_time - featurelog_obj.arrival;
-              prev_arrival_time = featurelog_obj.arrival;
-              fprintf(ad_features_fp, "%d,%s,%llu,%" PRIu64 ",%u,%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%f",
-                                      featurelog_obj.app_id, featurelog_obj.app_name, featurelog_obj.file_size, featurelog_obj.app_runtime, featurelog_obj.task_count, featurelog_obj.max_in_ready_queue, featurelog_obj.max_in_todo_queue, featurelog_obj.arrival, diff_arrival_time, featurelog_obj.app_lifetime, featurelog_obj.min_task, featurelog_obj.max_task, featurelog_obj.mean_task);
-              for (int i = 0; i < cedr_config.getTotalResources(); i++){
-                fprintf(ad_features_fp, ",%u", featurelog_obj.PE_todo_queue[i]);
-              }
-              for (int i = 0; i < cedr_config.getTotalResources(); i++){
-                fprintf(ad_features_fp, ",%f", hardware_thread_handle[i].total_runtime / (float) (total_makespan_end - total_makespan_start) );
-              }
-    
-            #if defined(USEPERF)
-            if (cedr_config.getUsePERF()){
-              for (int i=0; i < PERF_EVENT_NUM; i++){
-                fprintf(ad_features_fp, ",%llu", featurelog_obj.API_perf_counters[i]);
-              }
-              for (int i=0; i < PERF_EVENT_NUM; i++){
-                fprintf(ad_features_fp, ",%llu", featurelog_obj.APP_perf_counters[i]);
-              }
-            }
-            #endif                    
-            #if defined(CUPTI_LOGGING)
-              for (int i=0; i < CUPTI_EVENT_NUM; i++){
-                fprintf(ad_features_fp, ",%llu", featurelog_obj.APP_cupti_counters[i]);
-              }
-            #endif
-              fprintf(ad_features_fp, ",%lu",featurelog_obj.is_running);
-              //printf("APP IS RUNNING = %lu",featurelog_obj.is_running);
-              fprintf(ad_features_fp, "\n");
-              it = ad_feature_log_periodic.erase(it);
-            }
-            //system("cat log_dir/experiment0/ad_features.csv | wc -l"); // this was used to print the number of the lines
-            ad_features_log_id++;
-            if(cedr_config.getOverwritePeriodicLog()) chmod((log_path + "/ad_features" +".csv").c_str(), S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH);  
-            else chmod((log_path + "/ad_features" + std::to_string(ad_features_log_id) +".csv").c_str(), S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH); 
-            fclose(ad_features_fp);
-
-          }
-          prev_emul_time = emul_time;
-          //printf("Exited the if\n");
-        }
-      }
-    }
-        //printf("%" PRId64 "\n", anomaly_detection_duration);
-#endif
-
-    // Write timing trace logs if periodic logging is enabled
+    // Drain completed tasks before sampling/cleaning up their parent applications.
     if(cedr_config.getLogTraces()){
       if(cedr_config.getPeriodicLogs()){
         writeTimingTrace(trace_fp, cedr_config, hardware_thread_handle, true, &earliestStart, &latestFinish);
@@ -1168,20 +1059,21 @@ void launchDaemonRuntime(ConfigManager &cedr_config, pthread_t *resource_handle,
 
       if(cedr_config.getLogTraces()){
         completed_nonstreaming_apps.push_front(erased_app);
-        if(cedr_config.getPeriodicLogs()){
-          if(completed_nonstreaming_apps.size() == cedr_config.getPeriodicLoggingThreshold()){
-#if defined(ANOMALY_DETECTION)
-            writeApplicationTrace(apptrace_fp, cedr_config,  hardware_thread_handle, &completed_nonstreaming_apps, &earliestStart, &latestFinish, trace_fp, &total_makespan_start, &total_makespan_end, &ad_feature_log);
-#else
-            writeApplicationTrace(apptrace_fp, cedr_config,  hardware_thread_handle, &completed_nonstreaming_apps, &earliestStart, &latestFinish, trace_fp);
-#endif
-          }
-        }
+
       }
-      free(*poison_task_erase);
+      delete *poison_task_erase;
       poison_queue.erase(poison_task_erase);
     }
     pthread_mutex_unlock(&poison_queue_mutex);
+#if defined(ANOMALY_DETECTION)
+    sampleProfiles(arrived_nonstreaming_apps.empty() && !completed_nonstreaming_apps.empty());
+    if (!completed_nonstreaming_apps.empty() && completed_nonstreaming_apps.back()->profile_completed_logged) {
+      writeApplicationTrace(apptrace_fp, cedr_config, hardware_thread_handle, &completed_nonstreaming_apps,
+                            &earliestStart, &latestFinish, trace_fp, &total_makespan_start, &total_makespan_end, &ad_feature_log);
+      for (auto &feature : ad_feature_log) free(feature.PE_todo_queue);
+      ad_feature_log.clear();
+    }
+#endif
     // pthread_yield();
     #if defined(ANOMALY_DETECTION)
 
@@ -1237,7 +1129,7 @@ void launchDaemonRuntime(ConfigManager &cedr_config, pthread_t *resource_handle,
               ioctl(running_app->perf_fd[i], PERF_EVENT_IOC_DISABLE, 0);
             }
             for (int i=0; i < PERF_EVENT_NUM; i++){
-              read(running_app->perf_fd[i], &(perf_counter[i]), sizeof(uint64_t));
+              perf_counter[i] = readPerfCounter(running_app->perf_fd[i]);
               running_app->APP_perf_counters[i] = perf_counter[i];
               close(running_app->perf_fd[i]);
             }
@@ -1329,7 +1221,7 @@ void launchDaemonRuntime(ConfigManager &cedr_config, pthread_t *resource_handle,
       log_obj.start = task->start;
       log_obj.end = task->end;
       stream_timing_log.push_back(log_obj);
-      free(task);
+      delete task;
 
       completed_task_queue_length--;
     }
@@ -1450,11 +1342,12 @@ void launchDaemonRuntime(ConfigManager &cedr_config, pthread_t *resource_handle,
         ioctl(erase_app->perf_fd[i], PERF_EVENT_IOC_DISABLE, 0);
       }*/
       for (int i=0; i < PERF_EVENT_NUM; i++){
-        read(erase_app->perf_fd[i], &(perf_counter[i]), sizeof(uint64_t));
+        perf_counter[i] = erase_app->perf_fd[i] < 0 ? erase_app->APP_perf_counters[i] : readPerfCounter(erase_app->perf_fd[i]);
         erase_app->APP_perf_counters[i] = perf_counter[i];
         featurelog_obj.API_perf_counters[i] = erase_app->API_perf_counters[i];
         featurelog_obj.APP_perf_counters[i] = erase_app->APP_perf_counters[i];
         //close(erase_app->perf_fd[i]);
+          erase_app->perf_fd[i] = -1;
       }
     }
     #endif   

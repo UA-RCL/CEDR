@@ -1,10 +1,12 @@
 #include "threads.hpp"
+#include "runtime.hpp"
 #include <dlfcn.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <linux/sched.h>
 #include <sys/syscall.h>
 #include <cstdint>
+#include <algorithm>
 #include <thread>
 #include <unistd.h>
 
@@ -112,6 +114,7 @@ void *hardware_thread(void *ptr) {
 #if defined(USEPERF)
   struct perf_event_attr PERF_EA[PERF_EVENT_NUM]; // Might not be needed, can just use single variable
   int FILE_DESCRIPTOR[PERF_EVENT_NUM];
+  std::fill_n(FILE_DESCRIPTOR, PERF_EVENT_NUM, -1);
   uint64_t perf_ioc_id[PERF_EVENT_NUM];
   if (cedr_config->getUsePERF()){
     LOG_INFO << "Initializing PERF on thread " << self;
@@ -125,7 +128,13 @@ void *hardware_thread(void *ptr) {
       PERF_EA[i].exclude_hv = 1;
       FILE_DESCRIPTOR[i] = perf_event_open(&(PERF_EA[i]), 0, -1, -1, 0);
       if(FILE_DESCRIPTOR[i] == -1){
+          const int perf_error = errno;
         LOG_ERROR << "PERF error " << FILE_DESCRIPTOR[i] << " " << strerror(errno) << " on " << perf_events_string[i];
+        if (perf_error == EACCES || perf_error == EPERM) {
+          fprintf(stderr, "PERF access denied for %s: %s. Check perf_event_paranoid or CAP_PERFMON.\n",
+                  perf_events_string[i].c_str(), strerror(perf_error));
+          exit(EXIT_FAILURE);
+        }
       }
     }
   }
@@ -164,6 +173,7 @@ void *hardware_thread(void *ptr) {
     pthread_mutex_lock(thread_lock);
     if ((!worker_thread->todo_task_dequeue.empty()) && (worker_thread->resource_state != 3)) {
       auto *task = worker_thread->todo_task_dequeue.front();
+      cedr_barrier_t *completion_barrier = task->kernel_barrier;
       worker_thread->todo_task_dequeue.pop_front();
       worker_thread->task = task;
       #if defined(ANOMALY_DETECTION)
@@ -271,6 +281,7 @@ void *hardware_thread(void *ptr) {
 #endif
 #if defined(ANOMALY_DETECTION)
         uint64_t cur_exec = (task->end - task->start);
+        pthread_mutex_lock(&app_thread_map_mutex);
         worker_thread->total_runtime += cur_exec;
         // Moved `pthread_cond_signal` below task exec calculations!
         pthread_mutex_lock(barrier->mutex);
@@ -285,18 +296,14 @@ void *hardware_thread(void *ptr) {
             ioctl(FILE_DESCRIPTOR[i], PERF_EVENT_IOC_DISABLE, 0);
           }
           for (int i =0; i < PERF_EVENT_NUM; i++){
-            read(FILE_DESCRIPTOR[i],&(perf_counter[i]), sizeof(uint64_t));
+            perf_counter[i] = readPerfCounter(FILE_DESCRIPTOR[i]);
             worker_thread->task->app_pnt->API_perf_counters[i] += perf_counter[i];
           }
           LOG_INFO << "On worker thread " << self << "there were " << perf_counter[0] << " " << perf_events_string[0] << " and " << perf_counter[1] << " " << perf_events_string[1];
         }
 #endif       
+        pthread_mutex_unlock(&app_thread_map_mutex);
 #endif
-        pthread_mutex_lock(barrier->mutex);
-        if (++(*(barrier->completion_ctr)) == *(barrier->completion) ){
-          pthread_cond_signal(barrier->cond);
-        }
-        pthread_mutex_unlock(barrier->mutex);
       }
 #if defined(USEPAPI)
       if (cedr_config->getUsePAPI() && PAPI_is_initialized()) {
@@ -341,23 +348,22 @@ void *hardware_thread(void *ptr) {
 #if !defined(STATIC_API_COSTS)
       cedr_config->pushDashExecTime(task->task_type, worker_thread->thread_resource_type, task->end - task->start);
 #endif
-      if (cedr_config->getLogTraces()){
-        if(cedr_config->getPeriodicLogs()){
-          pthread_mutex_lock(thread_lock);
-          worker_thread->completed_task_dequeue.push_back(task);
-          pthread_mutex_unlock(thread_lock);
-        } else {
-          worker_thread->completed_task_dequeue.push_back(task);
-        }
+      // Publish all task metadata before waking an application that may finish
+      // immediately. The runtime may free the task and app after that wakeup.
+      pthread_mutex_lock(thread_lock);
+      if (cedr_config->getLogTraces()) {
+        worker_thread->completed_task_dequeue.push_back(task);
+      } else {
+        delete task;
       }
-      else{
-        free(task->task_name.data());
-        free(task->assigned_resource_name.data());
-        free(task->args.data());
-        free(task);
-      }
+      worker_thread->task = nullptr;
       worker_thread->resource_state = 0;
-      //pthread_mutex_unlock(thread_lock);
+      pthread_mutex_unlock(thread_lock);
+      pthread_mutex_lock(completion_barrier->mutex);
+      if (++(*completion_barrier->completion_ctr) == *completion_barrier->completion) {
+        pthread_cond_signal(completion_barrier->cond);
+      }
+      pthread_mutex_unlock(completion_barrier->mutex);
     } else {
       if (worker_thread->resource_state == 3) {
         pthread_mutex_unlock(thread_lock);
@@ -372,6 +378,9 @@ void *hardware_thread(void *ptr) {
     cuptiEventGroupDisable(eventGroup);
     cuptiEventGroupDestroy(eventGroup);
   }
+#endif
+#if defined(USEPERF)
+  for (int fd : FILE_DESCRIPTOR) if (fd >= 0) close(fd);
 #endif
   return nullptr;
 }

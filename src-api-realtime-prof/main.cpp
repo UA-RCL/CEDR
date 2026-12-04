@@ -152,6 +152,16 @@ int main(int argc, char **argv) {
     cedr_config.parseConfig(result["config-file"].as<std::string>());
   }
 
+#if !defined(USEPERF)
+  if (cedr_config.getUsePERF()) {
+    fprintf(stderr, "Use PERF requires compiling with -DUsePERF=ON\n");
+    return EXIT_FAILURE;
+  }
+#endif
+  if (!cedr_config.getTotalResources()) {
+    fprintf(stderr, "At least one worker thread is required\n");
+    return EXIT_FAILURE;
+  }
   PerfMon::initPerfLog();
 
   const unsigned int totalResources = cedr_config.getTotalResources();

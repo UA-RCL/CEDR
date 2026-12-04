@@ -3,6 +3,10 @@
 #include <plog/Log.h>
 #include <cstdint>
 #include <map>
+#include <vector>
+#include <cerrno>
+#include <cstring>
+#include <cstdlib>
 #include <string>
 
 #if defined(USEPERF)
@@ -65,4 +69,19 @@ struct read_perf_event{
   } perf_vals [PERF_EVENT_NUM];
 };
 
+#endif
+
+#if defined(USEPERF)
+// An unsupported counter is unavailable (zero), never uninitialized data.
+static unsigned long long readPerfCounter(int fd) {
+  uint64_t value = 0;
+  if (fd < 0) return 0;
+  ssize_t result;
+  do { result = read(fd, &value, sizeof(value)); } while (result < 0 && errno == EINTR);
+  if (result != sizeof(value)) {
+    LOG_ERROR << "Failed to read PERF counter: " << (result < 0 ? strerror(errno) : "counter was not scheduled");
+    return 0;
+  }
+  return value;
+}
 #endif

@@ -141,6 +141,7 @@ struct struct_app {       // TODO: Change to only consist of shared object stuff
   void *dlhandle;
   void (*main_func_handle)(void *);
   bool is_running;
+  bool profile_completed_logged;
   pthread_t app_pthread;
 
   uint64_t arrival_time;
@@ -159,6 +160,7 @@ struct struct_app {       // TODO: Change to only consist of shared object stuff
 #endif
 
 #if defined(USEPERF)
+  bool perf_enabled;
   int perf_fd[PERF_EVENT_NUM];
   uint64_t perf_ioc_id[PERF_EVENT_NUM];
   unsigned long long API_perf_counters[PERF_EVENT_NUM];

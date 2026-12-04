@@ -10,7 +10,7 @@
 
 - **CEDR‑API build & flow** used by HOPPERFISH 
 - **Applications**: build & runable examples used in profiling for anomaly detection
-- **Profiling**: current offline end‑to‑end flow (PERF-based counters); real‑time and GPU‑extended profiling coming soon
+- **Profiling**: offline end‑to‑end profiling and real‑time periodic sampling with PERF-based counters
 - **Neural networks**: datasets, pretrained models, and experiment scripts (AE demo)
 
 
@@ -57,7 +57,46 @@ HOPPERFISH integrates into the CEDR build via CMake. The default flow here enabl
 
 Artifacts will include the CEDR runtime libraries/binaries and example apps with HOPPERFISH hooks compiled in.
 
-> **Coming soon**: a `src-api-realtime-prof` build switch that enables **real‑time (sampling) profiling** and **extended GPU hardware counters**.
+### Real-time sampling build
+
+Select the realtime source tree explicitly; the default build still uses `src-api`:
+
+```bash
+cmake -S . -B build-realtime -DCEDR_TYPE=API -DRealtimeProfiling=ON \
+  -DUsePERF=ON -DAnomalyDetection=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build-realtime -j "$(nproc)"
+```
+
+To run your own application, copy the provided configuration into the build directory:
+
+```bash
+cp daemon_config_realtime.json build-realtime/
+cd build-realtime
+./cedr -c daemon_config_realtime.json -l INFO &
+cedr_pid=$!
+./sub_dag -a /absolute/path/to/application.so -n 10 -p 10000
+wait "$cedr_pid"
+```
+
+`Features` must enable `Enable Log Traces` and `Log Periodically` for sampling.
+`Logging Period (ms)` controls the sampling interval; `Periodic Logging Threshold`
+controls trace cleanup and is separate from that interval. `Overwriting Periodic
+Log File: false` preserves sample history in `log_dir/experimentN/ad_features.csv`.
+With overwrite enabled, the file contains only the latest batch; earlier applications
+and samples disappear. `app_is_running` is `1` for live samples and `0` for the final
+sample. APP counters are cumulative for each application thread; API counters
+accumulate completed API calls, so a running API call is included after it finishes.
+Counters are raw PERF counts and are not normalized for hardware multiplexing.
+Unsupported events are reported in the daemon log and recorded as zero. PERF access
+denials terminate the runtime with an error; check the host's `perf_event_paranoid`
+or `CAP_PERFMON` access if this occurs.
+
+The supplied configuration uses Linux's normal thread scheduling (`Loosen Thread
+Permissions: true`). Periodic realtime profiling is distinct from Linux realtime
+scheduling: setting this option to `false` requests `SCHED_RR` priority 99 for worker
+threads and requires the appropriate host permissions. Sampling runs in the CEDR
+scheduler loop, so its interval is a target rather than a hard deadline. GPU/CUPTI
+profiling requires separate CUDA support.
 
 For **detailed CEDR run/config instructions** (platform and scheduler configuration and app submission), follow the upstream tutorial: <https://github.com/UA-RCL/CEDR/blob/tutorial/CEDR_tutorial.md>.
 
@@ -194,12 +233,23 @@ If you use this repository or parts of it in academic work, please cite:
 - **CEDR** project: <https://ua-rcl.github.io/projects/cedr/>
 - **HOPPERFISH**:
 ```bibtex
-@article{ghanim2025hopperfish,
-  title={HOPPERFISH: Holistic Profiling with Portable Extensible and Robust Framework Intended for Systems with Heterogeneity},
-  author={Ghanim, Mustafa and Gener, Serhan and Suluhan, H Umut and Dattilo, Parker and Akoglu, Ali},
-  journal={ACM Transactions on Architecture and Code Optimization},
-  year={2025},
-  publisher={ACM New York, NY}
+@article{10.1145/3769087,
+  author = {Ghanim, Mustafa and Gener, Serhan and Suluhan, H. Umut and Dattilo, Parker and Akoglu, Ali},
+  title = {HOPPERFISH: Holistic Profiling with Portable Extensible and Robust Framework Intended for Systems with Heterogeneity},
+  year = {2025},
+  issue_date = {December 2025},
+  publisher = {Association for Computing Machinery},
+  address = {New York, NY, USA},
+  volume = {22},
+  number = {4},
+  issn = {1544-3566},
+  url = {https://doi.org/10.1145/3769087},
+  doi = {10.1145/3769087},
+  journal = {ACM Trans. Archit. Code Optim.},
+  month = dec,
+  articleno = {130},
+  numpages = {27},
+  keywords = {Heterogeneous SoC, profiling, neural networks, autoencoder, FPGA-based emulation}
 }
 ```
 
